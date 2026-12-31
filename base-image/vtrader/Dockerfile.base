@@ -1,0 +1,202 @@
+# vTrader code-quality environment: CQ toolchain + vTrader's third-party deps.
+#
+#   docker build -f Dockerfile.base --secret id=ssh_key,src=$HOME/.ssh/id_ed25519 \
+#                --build-arg VTRADER_REF=CVTE-Sprint-56 -t vtrader-cq-env:1.0.0 .
+#
+# What is here vs not:
+#   here        third-party libraries, pinned, rebuilt rarely. Also the CQ
+#               tools, identical to cq-std-env so "analysed" means one thing.
+#   ci/cq-prepare.sh   the five INTERNAL LogicielServices libraries. Each tracks
+#               a moving branch, so baking them here serves stale code with
+#               nothing to show it.
+FROM almalinux:9.6
+
+# Optional single-mirror pin. Leave empty on normal infrastructure - dnf's
+# mirrorlist is the better default. Set it on a host whose resolver is
+# configured "timeout:1 attempts:1" (a WSL default), where one dropped DNS
+# packet fails a lookup and dnf walks the whole mirror list before aborting the
+# layer: --build-arg ALMA_BASEURL=http://mum.aws.repo.almalinux.org
+ARG ALMA_BASEURL=
+RUN if [ -n "$ALMA_BASEURL" ]; then \
+        sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+               -e "s|^#[[:space:]]*baseurl=https://repo\.almalinux\.org|baseurl=${ALMA_BASEURL}|" \
+               /etc/yum.repos.d/almalinux*.repo; \
+    fi && \
+    printf 'retries=10\ntimeout=60\n' >> /etc/dnf/dnf.conf && \
+    dnf -y install epel-release dnf-plugins-core && \
+    dnf config-manager --set-enabled crb && \
+    dnf -y groupinstall "Development Tools" && \
+    dnf -y install \
+        cmake git wget tar which perl file \
+        openssh-clients ca-certificates \
+        libtool-ltdl-devel libevent-devel openldap-devel lz4-devel \
+        python3 python3-pip && \
+    dnf clean all && \
+    # install_system_wide.sh calls sudo; this image is already root and a
+    # setuid binary has no place in a build image.
+    printf '#!/bin/sh\nexec "$@"\n' > /usr/bin/sudo && chmod 755 /usr/bin/sudo
+
+# ---- CQ tools (platform-owned, identical to cq-std-env) --------------------
+# Clang is PINNED to 21.1.8 from the AlmaLinux 9.8 vault instead of taken from
+# the rolling AppStream, which now serves 22.1.8. Modules/Replicon/codegen is a
+# clang-tooling program built against these headers and RepliconCodegen.cmake
+# looks for clang++-21:
+#   22.1.8  removed ASTContext::getEnumType()/getRecordType() - does not compile
+#   21.1.8  builds clean (measured, 1m54s)                    <- pinned here
+#   19.1.7  (9.6 vault) predates llvm::RewriteBuffer          - does not compile
+# clang-devel and llvm-devel arrive as dependencies, so they are named too: an
+# unpinned dependency would pull 22.x headers under a 21.x clang.
+# Only the repo is pinned, not the image - every other package stays on the
+# stream the rest of this file was built against. ALMA_BASEURL above rewrites
+# the stock repos only; this file is written after that layer, so a local
+# mirror does not redirect the vault URL.
+RUN printf '%s\n' \
+        '[alma98-appstream]' \
+        'name=AlmaLinux 9.8 AppStream (vault) - clang pin only' \
+        'baseurl=https://vault.almalinux.org/9.8/AppStream/x86_64/os/' \
+        'enabled=0' \
+        'gpgcheck=1' \
+        'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-9' \
+        > /etc/yum.repos.d/almalinux-9.8-vault.repo && \
+    dnf -y --enablerepo=alma98-appstream install \
+        clang-21.1.8 clang-devel-21.1.8 clang-tools-extra-21.1.8 \
+        llvm-devel-21.1.8 && \
+    dnf -y install cppcheck util-linux lcov \
+        libasan libubsan libtsan && \
+    clang++ --version | grep -q "clang version 21\." && \
+    dnf clean all && \
+    python3 -m venv /opt/codequality-env && \
+    /opt/codequality-env/bin/pip install --no-cache-dir --upgrade pip && \
+    for attempt in 1 2 3 4 5; do \
+        /opt/codequality-env/bin/pip install --no-cache-dir \
+            --retries 20 --timeout 60 \
+            codechecker diff-cover gcovr && break; \
+        echo "pip attempt ${attempt} failed; retrying in 20s"; sleep 20; \
+    done; \
+    # A for-loop always exits 0, so assert what landed.
+    /opt/codequality-env/bin/CodeChecker version >/dev/null && \
+    /opt/codequality-env/bin/gcovr --version >/dev/null && \
+    /opt/codequality-env/bin/diff-cover --version >/dev/null
+
+# Below the dnf layers: an ENV change invalidates everything under it.
+# ACE_ROOT is not decoration - cmake/FindACE.cmake searches it FIRST and falls
+# back to /usr/local, which holds an ACE built without SSL. 107 TUs then fail on
+# a missing ace/SSL header while configure still reports success.
+ENV DEPS=/opt/logiciel \
+    CMAKE_PREFIX_PATH=/opt/logiciel \
+    ACE_ROOT=/opt/logiciel \
+    LD_LIBRARY_PATH="/opt/logiciel/lib:/opt/logiciel/lib64" \
+    PATH="/opt/codequality-env/bin:/opt/logiciel/bin:${PATH}"
+
+# Which ref to take the install script from. Pin to a SHA when the script
+# changes: on a branch name the RUN line is unchanged, Docker reuses the cached
+# layer, and the "rebuilt" image still holds the old libraries.
+ARG VTRADER_REF=CVTE-Sprint-56
+
+# Build fan-out. Empty means "the script's own defaults", which on a build host
+# is fine and on a memory-limited one is fatal: the CMake deps build with an
+# UNLIMITED -j (see the layer below), not one job per core. Scoped to that
+# layer - nothing persists, because an image that lies about its core count is
+# a trap for whoever debugs it next.
+ARG BUILD_JOBS=
+
+# ---- third-party, via the repo's own install script ------------------------
+# The script is the single source of truth for HOW each dependency is built.
+# Copying its steps here would mean maintaining them twice.
+#
+# Only scripts/ is fetched. One credential, one scheme: the repos are a mix of
+# git@ and https://, so insteadOf normalises them and the key below covers all.
+# The key is read straight from the secret mount through GIT_SSH_COMMAND - no
+# ssh-agent, which needs a live host process that does not survive a reboot and
+# whose death reads as a deploy-key failure. A secret mount never enters a layer.
+RUN --mount=type=secret,id=ssh_key,required=true <<'BASH'
+set -eux
+export GIT_SSH_COMMAND="ssh -i /run/secrets/ssh_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+git config --global url."git@github.com:".insteadOf "https://github.com/"
+
+git clone --depth 1 --filter=blob:none --sparse --branch "$VTRADER_REF" \
+    https://github.com/LogicielServices/vTrader-64.git /tmp/vtrader-scripts
+cd /tmp/vtrader-scripts
+git sparse-checkout set scripts
+chmod +x scripts/install_system_wide.sh scripts/install_ThirdPartyDepsForLinux.sh
+
+# System packages from the project's own list, so one added there reaches this
+# image by rebuilding it.
+./scripts/install_system_wide.sh
+dnf clean all
+
+# Two build paths, two different knobs - neither covers both:
+#
+#   cmake --build . --parallel   (the 16 CMake deps, Unix Makefiles generator)
+#       With no number this passes a BARE -j to make, i.e. unlimited jobs, not
+#       one per core. CMAKE_BUILD_PARALLEL_LEVEL is the only thing that caps it;
+#       cmake never calls nproc.
+#
+#   make -j"$(nproc)"            (wxWidgets, ACE, libxml2)
+#       An explicit -j on the command line beats MAKEFLAGS, so the only way in
+#       is nproc itself - hence the shim.
+#
+# MAKEFLAGS is set as a backstop for a bare `make` in a sub-build; it overrides
+# neither of the two above.
+# Both are removed below.
+if [ -n "${BUILD_JOBS:-}" ]; then
+    printf '#!/bin/sh\necho %s\n' "$BUILD_JOBS" > /usr/local/bin/nproc
+    chmod 755 /usr/local/bin/nproc
+    # `cmake --build . --parallel` with no number does NOT read
+    # CMAKE_BUILD_PARALLEL_LEVEL - measured: a bare --parallel on the command line
+    # overrides the env var and asks make for an UNLIMITED -j (37 concurrent
+    # compilers were seen with nproc reporting 1). MAKEFLAGS cannot override it
+    # either. The only thing that works is putting a number on the command, so the
+    # flag is rewritten in the copy.
+    grep -q 'cmake --build \. --parallel$' scripts/install_ThirdPartyDepsForLinux.sh \
+        || { echo "the --parallel call changed shape; re-check the job cap" >&2; exit 1; }
+    sed -i -E "s|cmake --build \. --parallel\$|cmake --build . --parallel $BUILD_JOBS|" \
+        scripts/install_ThirdPartyDepsForLinux.sh
+fi
+echo "[base] third-party build fan-out: $(nproc) jobs"
+
+# The script builds each dependency under $(pwd)/download/<name>/build. Run it
+# from a staging dir so that tree can be kept - see the next layer.
+mkdir -p /tmp/tpd && cd /tmp/tpd
+/tmp/vtrader-scripts/scripts/install_ThirdPartyDepsForLinux.sh \
+    --install_path /opt/logiciel \
+    --install googletest,benchmark,quill12,fmt,cli,onetbb,g3log,libzmq,cppzmq,flatbuffers,wxWidgets,ace,libxml2,hiredis,redisplusplus,rapidjson
+
+# tests/CMakeLists.txt does NOT use /opt/logiciel for GTest. It hardcodes
+#   ${CMAKE_SOURCE_DIR}/../third-party_dep/benchmark/build/{lib,third_party/...}
+# i.e. google-benchmark's BUILD TREE, which carries the googletest it downloaded
+# via -DBENCHMARK_DOWNLOAD_DEPENDENCIES=on. With SRC=/src that resolves to
+# /third-party_dep, so the tree is kept there. Everything else under download/
+# is ~3GB of intermediate build output and is dropped.
+mkdir -p /third-party_dep
+mv /tmp/tpd/download/benchmark /third-party_dep/benchmark
+rm -f /usr/local/bin/nproc
+rm -rf /tmp/tpd /tmp/vtrader-scripts /root/.gitconfig /root/.cache
+BASH
+
+# Fail here, not three stages into a pipeline run. Each name is one that ldd of
+# a vTrader binary actually resolves out of /opt/logiciel.
+RUN set -eux; \
+    # One `ls` over both dirs fails when EITHER glob is unmatched, even if the
+    # other found the library - ACE lands in lib/, fmt in lib64/. Test them
+    # separately and accept either.
+    have() { ls /opt/logiciel/lib/$1 >/dev/null 2>&1 || ls /opt/logiciel/lib64/$1 >/dev/null 2>&1; }; \
+    for lib in libACE libwx_base-2.8 libxml2 libtbb libg3log libzmq libhiredis libredis++; do \
+        have "${lib}*.so*" || { echo "MISSING from /opt/logiciel: $lib"; exit 1; }; \
+    done; \
+    # fmt builds static (no BUILD_SHARED_LIBS in the script's args), so it is
+    # checked separately rather than through the .so glob above.
+    have libfmt.a || { echo 'MISSING: libfmt.a'; exit 1; }; \
+    test -d /opt/logiciel/include/quill; \
+    # GTest and benchmark are consumed through find_package from this prefix
+    # (tests/CMakeLists.txt), so assert the config packages, not a build tree.
+    have libgtest.a || { echo 'MISSING: libgtest.a'; exit 1; }; \
+    test -d /opt/logiciel/include/gtest; \
+    test -f /opt/logiciel/lib64/cmake/GTest/GTestConfig.cmake; \
+    test -f /opt/logiciel/lib64/cmake/benchmark/benchmarkConfig.cmake; \
+    command -v CodeChecker report-converter gcovr diff-cover cppcheck clang-tidy setarch cmake git >/dev/null; \
+    echo 'int main(){return 0;}' > /tmp/p.cpp; \
+    for s in address undefined thread; do \
+        g++ -fsanitize=$s -o /tmp/p /tmp/p.cpp || { echo "sanitizer $s unusable" >&2; exit 1; }; \
+    done; rm -f /tmp/p /tmp/p.cpp; \
+    echo "vtrader-cq-env verified"

@@ -95,6 +95,31 @@ every pre-existing race scored net-new forever. `trace_tests.cpp:1854` was
 needs no rewriting. The `==N==` prefix is only the parser's cue, so a constant
 serves.
 
+**Every coverage exclude matched nothing.** gcovr picks the filter kind from the
+pattern's first character: one starting with "/" is matched against the absolute
+path, anything else against the path relative to --root (gcovr/options.py:110,
+RelativeFilter). Both of the platform's own rules, and every coverage_exclude a
+repo ships, were written in the ".*/tests?/.*" form - which needs a slash before
+"tests", and the relative path "tests/Foo.cpp" has not got one. The rules were
+silently inert on all four repos since the stage was written.
+
+Measured on vTrader: the report carried 22 files and 5280 lines that were meant
+to be excluded - 10 under tests/, 11 under build-cov/, one under Modules/siren/.
+Overall coverage read 12.87% against a true 12.50%. The overall number barely
+moves, but the gate reads *diff* coverage, and test files are well covered by
+construction (43% here against 12% for product code), so the inflation lands
+where it is counted. Verified against gcovr's own FilterOption.build_filter():
+the old rules match NOTHING, the anchored ones match the intended files.
+
+Rules are now anchored absolute - "/.*/tests?/.*" - and repo-supplied rules go
+through `cq_abs_filter`, which prefixes "/" to a pattern beginning with ".". No
+repo has to change its cq.yaml. Note "tests?" still does not match a directory
+called "unittests"; that was true before and is unchanged.
+
+The consequence to know: every repo's coverage number drops by whatever its test
+code was contributing, so stored coverage baselines shift once on the first run
+after this change.
+
 ## Known limitation
 
 report-converter headlines a TSan report at whichever frame its heuristic

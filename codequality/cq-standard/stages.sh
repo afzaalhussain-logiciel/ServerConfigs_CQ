@@ -6,8 +6,10 @@
 #                        ubsan reports                      tree DELETED
 #   cq_measure_coverage  -O0 --coverage -> cobertura, diff-cover
 #                                                           tree DELETED
-#   cq_build_thread      thread -> builds only; cq_run_thread runs it later
-#                                                           tree KEPT, pruned
+#   cq_build_thread      thread -> builds only; cq_run_thread runs it later.
+#                        BOTH are called from tsan.sh, not the image build:
+#                        TSan needs personality(ADDR_NO_RANDOMIZE), which only
+#                        the relaxed-seccomp run step permits. tree pruned
 set -eu
 
 build_jobs() { echo "${JOBS:-$(nproc)}"; }
@@ -67,6 +69,21 @@ run_tests() {             # run_tests <build-dir> <log> [runner]
 
 # Strips ctest's line-number prefix, which stops the asan parser matching, and
 # normalises the pid, which otherwise lands in the report hash. README.md.
+# gcovr chooses the filter kind from the pattern's FIRST character: one starting
+# with '/' is matched against the absolute path, anything else against the path
+# relative to --root (gcovr/options.py:110, RelativeFilter). So '.*/tests?/.*'
+# needs a slash before "tests", which the relative path "tests/Foo.cpp" has not
+# got - the rule matched nothing and test code was counted in coverage. Measured
+# on vTrader: 22 files, 5280 lines, that every repo believed were excluded.
+# Anchoring restores the intent and leaves an already-absolute rule alone.
+cq_abs_filter() {   # cq_abs_filter <gcovr-regex>
+    case $1 in
+        /*) echo "$1" ;;
+        .*) echo "/$1" ;;   # '.*/vendor/.*' -> '/.*/vendor/.*'
+        *)  echo "$1" ;;    # a genuinely relative rule already works
+    esac
+}
+
 normalise_sanitizer_log() {   # normalise_sanitizer_log <log>
     sed -i -E -e 's/^[0-9]+: //' \
         -e 's/^(WARNING: ThreadSanitizer: .*)[(]pid=[0-9]+[)]/==0==\1(pid=0)/' "$1"
@@ -166,16 +183,24 @@ cq_measure_coverage() {
 
         # Build trees and tests are platform policy; vendored paths are repo
         # knowledge and arrive in COVERAGE_EXCLUDE (cq.yaml: coverage_exclude).
-        local ex=(--exclude '.*/build.*/.*' --exclude '.*/tests?/.*')
+        # Every rule is anchored absolute - see cq_abs_filter.
+        local ex=(--exclude '/.*/build.*/.*' --exclude '/.*/tests?/.*')
         # set -f: these are regexes, and an unquoted expansion globs them.
         set -f
         local _p
-        for _p in ${COVERAGE_EXCLUDE:-}; do ex+=(--exclude "$_p"); done
+        for _p in ${COVERAGE_EXCLUDE:-}; do ex+=(--exclude "$(cq_abs_filter "$_p")"); done
         set +f
         # ignore-parse-errors: gcov emits 'branch N taken -1' for inlined code
         # and gcovr treats it as fatal, writing no report at all.
+        # source_not_found: one unreadable source aborts the WHOLE run (rc 64,
+        # empty cobertura.xml), so a single file a test deleted, or a generated
+        # file the build tree no longer holds, costs every other file's data.
+        # Measured on vTrader: codegen_verify_regeneration deletes a generated
+        # header on every run and took the entire 573-file report with it. The
+        # test still fails visibly in ctest; only the coverage report recovers.
         gcovr --root "$src" "${ex[@]}" \
               --merge-mode-functions=separate --gcov-ignore-parse-errors=negative_hits.warn \
+              --gcov-ignore-errors=source_not_found \
               --xml "$QC/coverage/cobertura.xml" --txt "$QC/coverage/coverage.txt" "$b" || true
         test -s "$QC/coverage/cobertura.xml" \
             || { echo "[cq] gcovr produced no cobertura.xml - coverage is BROKEN, not 0%" >&2; exit 1; }
@@ -194,7 +219,11 @@ cq_build_thread() {       # cq_build_thread <tag> <skipfile>
     # Separate statements: bash expands every word of `local` before running it,
     # so $tag on the same line would still be unset under set -u.
     local tag=$1 skip=$2
-    local src; src="$(src_dir)"
+    # src_dir_for, not src_dir: the tag names the ref, so the tree follows from
+    # the tag alone. src_dir reads CQ_SRC, which only the baseline RUN block set
+    # - calling this from tsan.sh would have built the baseline tree from the
+    # TARGET's sources and attributed its reports to the wrong ref.
+    local src; src="$(src_dir_for "$tag")"
     local b="$src/build-tsan-$tag" tgt=""
     # Baked in at configure time, so the tag has to pick the directory here.
     local outdir; [ "$tag" = baseline ] && outdir="$QC/baseline" || outdir="$QC"
@@ -205,11 +234,21 @@ cq_build_thread() {       # cq_build_thread <tag> <skipfile>
           -DCMAKE_CXX_FLAGS="-fsanitize=thread $SAN_DEBUG -O1" \
           -DCMAKE_C_FLAGS="-fsanitize=thread $SAN_DEBUG -O1" \
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
-    cmake --build "$b" -j"$(build_jobs)"
+    # CQ_RUNNER (setarch -R, set by tsan.sh) must wrap the BUILD, not just the
+    # test run: a build that executes an instrumented binary it just compiled -
+    # vTrader runs replicon-codegen to generate schema headers - aborts with
+    # "ThreadSanitizer: unexpected memory mapping" without it, reported as
+    # Error 66 on a stamp file with no mention of ASLR.
+    ${CQ_RUNNER:-} cmake --build "$b" -j"$(build_jobs)"
     require_instrumentation "$b" __tsan_
 
+    # Largely redundant now that cq_run_thread deletes the whole tree after its
+    # run - kept because it halves the tree WHILE the second one builds, and the
+    # targets route still relinks nothing.
     # Nothing later needs the objects: ctest runs the executables and
-    # cq_sanitize relinks nothing. Measured 814MB -> ~200MB.
+    # cq_sanitize relinks nothing. Measured 814MB -> ~200MB (vTrader: 7285MB ->
+    # 2600MB). Symbolization is unaffected - -g puts .debug_info/.debug_line in
+    # the linked executable and no split DWARF is used, so TSan reads the binary.
     find "$b" -name '*.o' -delete
     echo "[cq] thread tree kept for the run step ($(du -sh "$b" | cut -f1)) -> $b"
 }

@@ -8,8 +8,10 @@
 # later layer leaves the bytes in the earlier one and the image does not
 # shrink at all - which is what keeps this image small.
 #
-# Tree C (thread) survives: TSan calls personality(ADDR_NO_RANDOMIZE) and
-# cannot execute during a build, so step 2 runs it with seccomp relaxed.
+# Tree C (thread) is not built here at all. TSan calls
+# personality(ADDR_NO_RANDOMIZE) and cannot execute during a build, so step 2
+# both builds and runs it with seccomp relaxed - which is also the only way a
+# repo whose build executes something it just compiled can have a thread tree.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
@@ -69,6 +71,12 @@ fetch_ref "$BASELINE_REF" "refs/heads/$BASELINE_REF" || true
 git checkout -q --detach refs/heads/cq-target
 git submodule update --init --recursive --depth 1 --jobs 1
 git log -1 --oneline
+
+# A coverage service keys a report by commit SHA and cannot detect one: the
+# clone lives in this container, and the agent that uploads has no checkout.
+mkdir -p "$QC"
+printf 'target_ref=%s\ntarget_sha=%s\n' "$TARGET_REF" "$(git rev-parse HEAD)" \
+    > "$QC/revision.txt"
 BASH
 
 # The repo owns its scope in a single first-match-wins skipfile.
@@ -106,12 +114,6 @@ set -eux
 cq_measure_coverage
 BASH
 
-RUN <<'BASH'
-set -eux
-. /etc/cq/stages.sh
-cq_build_thread target /etc/cq/skipfile.txt
-BASH
-
 # Baseline, only when the server has no run for it or a refresh was asked for.
 # Coverage is skipped: changed-line coverage is a property of the diff, and the
 # monolithic design already treated the baseline this way.
@@ -136,6 +138,8 @@ git -C "$SRC" worktree add -q --detach "$BASE_SRC" "refs/heads/${BASELINE_REF}"
 cd "$BASE_SRC"
 git submodule update --init --recursive --depth 1 --jobs 1
 echo "[cq] baseline ${BASELINE_REF} at $(git rev-parse --short HEAD) in $BASE_SRC"
+printf 'baseline_ref=%s\nbaseline_sha=%s\n' "$BASELINE_REF" "$(git rev-parse HEAD)" \
+    >> "$QC/revision.txt"
 [ -n "${PREPARE:-}" ] && eval "$PREPARE" || true
 export CQ_SRC="$BASE_SRC"
 # The baseline's OWN scope, from its own checkout, so a stored baseline run is
@@ -151,7 +155,6 @@ fi
 require_absolute_rules "$base_sf"
 sed -E "s|^([+-])$SRC/|\1$BASE_SRC/|" "$base_sf" > /etc/cq/skipfile-baseline.txt
 cq_analyse_memory "$QC/baseline/reports" /etc/cq/skipfile-baseline.txt
-cq_build_thread baseline /etc/cq/skipfile-baseline.txt
 BASH
 
 CMD ["bash", "/etc/cq/tsan.sh"]

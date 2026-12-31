@@ -1,0 +1,39 @@
+# vTrader third-party versions, as declared on CVTE-Sprint-56.
+#
+# This file is a RECORD, not a source of truth: the base image builds the
+# dependencies by running the repo's own scripts/install_ThirdPartyDepsForLinux.sh,
+# so the Branch_* block in that script is authoritative. check-drift.sh compares
+# the two and fails when they diverge.
+#
+# Read from: scripts/install_ThirdPartyDepsForLinux.sh @ 24de3865 (2026-12-18)
+
+# ---- external ----
+BOOST=1.82.0                  # from install_system_wide.sh (dnf), not the script
+ONETBB=v2021.11.0
+GOOGLEBENCHMARK=v1.8.0
+QUILL12=v12.0.0               # was v1.7.3 in the 2026-11 draft - major jump
+FMT=12.1.0                    # was 10.2.1
+CLI=v2.1.0
+GOOGLETEST=v1.17.0
+G3LOG=2.4
+LIBZMQ=v4.3.5
+CPPZMQ=v4.11.0
+FLATBUFFERS=v23.5.26
+WXWIDGETS=2.8.11
+ACE=7.1.1
+LIBXML2=2.7.7
+
+# The script carries these three on "master". A moving ref cannot be detected by
+# a content hash and an upstream force-push would land silently, so the image
+# pins them. Bump deliberately.
+HIREDIS=master                # script value; pin to v1.2.0 when the team agrees
+REDISPLUSPLUS=master          # pin to 1.3.13
+RAPIDJSON=master              # pin to v1.1.0
+
+# ---- internal (NOT baked into the base image - see ci/cq-prepare.sh) ----
+# Defaults only. Each is overridable as a CI parameter.
+LIBLOGGER=CVTE-2674_Build-System-Improvements
+TRADERPOSITION=consolidated_branch
+MARKETDATACLIENT=feature/trade-condition-o
+RISK=RAE_v5.7.0-branch
+MESSAGEFORMATLIB=tls-for-oe
