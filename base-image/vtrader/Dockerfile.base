@@ -37,19 +37,9 @@ RUN if [ -n "$ALMA_BASEURL" ]; then \
     printf '#!/bin/sh\nexec "$@"\n' > /usr/bin/sudo && chmod 755 /usr/bin/sudo
 
 # ---- CQ tools (platform-owned, identical to cq-std-env) --------------------
-# Clang is PINNED to 21.1.8 from the AlmaLinux 9.8 vault instead of taken from
-# the rolling AppStream, which now serves 22.1.8. Modules/Replicon/codegen is a
-# clang-tooling program built against these headers and RepliconCodegen.cmake
-# looks for clang++-21:
-#   22.1.8  removed ASTContext::getEnumType()/getRecordType() - does not compile
-#   21.1.8  builds clean (measured, 1m54s)                    <- pinned here
-#   19.1.7  (9.6 vault) predates llvm::RewriteBuffer          - does not compile
-# clang-devel and llvm-devel arrive as dependencies, so they are named too: an
-# unpinned dependency would pull 22.x headers under a 21.x clang.
-# Only the repo is pinned, not the image - every other package stays on the
-# stream the rest of this file was built against. ALMA_BASEURL above rewrites
-# the stock repos only; this file is written after that layer, so a local
-# mirror does not redirect the vault URL.
+# Clang pinned to 21.1.8 from the 9.8 vault: Replicon's codegen is a
+# clang-tooling program and only 21.x compiles it. All four packages are named
+# because clang-devel/llvm-devel otherwise arrive unpinned. README "Clang".
 RUN printf '%s\n' \
         '[alma98-appstream]' \
         'name=AlmaLinux 9.8 AppStream (vault) - clang pin only' \
@@ -62,8 +52,13 @@ RUN printf '%s\n' \
         clang-21.1.8 clang-devel-21.1.8 clang-tools-extra-21.1.8 \
         llvm-devel-21.1.8 && \
     dnf -y install cppcheck util-linux lcov \
-        libasan libubsan libtsan && \
+        libasan libubsan libtsan python3-dnf-plugin-versionlock && \
     clang++ --version | grep -q "clang version 21\." && \
+    # The deps layer runs the repo's install_system_wide.sh, whose dnf upgraded
+    # straight over this pin. versionlock blocks the upgrade but leaves installs
+    # working, which "exclude" would not. README "Clang".
+    rpm -qa 'clang*' 'llvm*' | xargs -r dnf -y versionlock add && \
+    dnf versionlock list && \
     dnf clean all && \
     python3 -m venv /opt/codequality-env && \
     /opt/codequality-env/bin/pip install --no-cache-dir --upgrade pip && \
@@ -125,29 +120,13 @@ chmod +x scripts/install_system_wide.sh scripts/install_ThirdPartyDepsForLinux.s
 ./scripts/install_system_wide.sh
 dnf clean all
 
-# Two build paths, two different knobs - neither covers both:
-#
-#   cmake --build . --parallel   (the 16 CMake deps, Unix Makefiles generator)
-#       With no number this passes a BARE -j to make, i.e. unlimited jobs, not
-#       one per core. CMAKE_BUILD_PARALLEL_LEVEL is the only thing that caps it;
-#       cmake never calls nproc.
-#
-#   make -j"$(nproc)"            (wxWidgets, ACE, libxml2)
-#       An explicit -j on the command line beats MAKEFLAGS, so the only way in
-#       is nproc itself - hence the shim.
-#
-# MAKEFLAGS is set as a backstop for a bare `make` in a sub-build; it overrides
-# neither of the two above.
-# Both are removed below.
+# The script builds two ways and no single knob caps both, hence an nproc shim
+# and a rewritten --parallel. README "Job control".
 if [ -n "${BUILD_JOBS:-}" ]; then
     printf '#!/bin/sh\necho %s\n' "$BUILD_JOBS" > /usr/local/bin/nproc
     chmod 755 /usr/local/bin/nproc
-    # `cmake --build . --parallel` with no number does NOT read
-    # CMAKE_BUILD_PARALLEL_LEVEL - measured: a bare --parallel on the command line
-    # overrides the env var and asks make for an UNLIMITED -j (37 concurrent
-    # compilers were seen with nproc reporting 1). MAKEFLAGS cannot override it
-    # either. The only thing that works is putting a number on the command, so the
-    # flag is rewritten in the copy.
+    # A bare --parallel asks make for an unlimited -j; only a number caps it.
+    # The grep aborts if the call changes shape.
     grep -q 'cmake --build \. --parallel$' scripts/install_ThirdPartyDepsForLinux.sh \
         || { echo "the --parallel call changed shape; re-check the job cap" >&2; exit 1; }
     sed -i -E "s|cmake --build \. --parallel\$|cmake --build . --parallel $BUILD_JOBS|" \
@@ -162,12 +141,8 @@ mkdir -p /tmp/tpd && cd /tmp/tpd
     --install_path /opt/logiciel \
     --install googletest,benchmark,quill12,fmt,cli,onetbb,g3log,libzmq,cppzmq,flatbuffers,wxWidgets,ace,libxml2,hiredis,redisplusplus,rapidjson
 
-# tests/CMakeLists.txt does NOT use /opt/logiciel for GTest. It hardcodes
-#   ${CMAKE_SOURCE_DIR}/../third-party_dep/benchmark/build/{lib,third_party/...}
-# i.e. google-benchmark's BUILD TREE, which carries the googletest it downloaded
-# via -DBENCHMARK_DOWNLOAD_DEPENDENCIES=on. With SRC=/src that resolves to
-# /third-party_dep, so the tree is kept there. Everything else under download/
-# is ~3GB of intermediate build output and is dropped.
+# DEAD since tests/CMakeLists.txt moved to find_package(GTest/benchmark) on
+# cq-std; 31MB, drop at the next rebuild. README "Third-party tree".
 mkdir -p /third-party_dep
 mv /tmp/tpd/download/benchmark /third-party_dep/benchmark
 rm -f /usr/local/bin/nproc
@@ -195,6 +170,12 @@ RUN set -eux; \
     test -f /opt/logiciel/lib64/cmake/GTest/GTestConfig.cmake; \
     test -f /opt/logiciel/lib64/cmake/benchmark/benchmarkConfig.cmake; \
     command -v CodeChecker report-converter gcovr diff-cover cppcheck clang-tidy setarch cmake git >/dev/null; \
+    # Asserted after the deps layer, not only at install: the first build
+    # passed the same check upstream and still shipped 22.1.8.
+    clang++ --version | grep -q "clang version 21\." \
+        || { echo "clang is $(clang++ --version | head -1) - Replicon codegen needs 21.x" >&2; exit 1; }; \
+    command -v clang++-21 >/dev/null \
+        || { echo "clang++-21 missing - RepliconCodegen.cmake looks for it by name" >&2; exit 1; }; \
     echo 'int main(){return 0;}' > /tmp/p.cpp; \
     for s in address undefined thread; do \
         g++ -fsanitize=$s -o /tmp/p /tmp/p.cpp || { echo "sanitizer $s unusable" >&2; exit 1; }; \

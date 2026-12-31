@@ -119,3 +119,63 @@ WSL set it to 2 and leave it empty on real infrastructure.
 Empty does **not** mean "one job per core". The 16 CMake dependencies build via
 `cmake --build . --parallel` with no number, which on the Unix Makefiles
 generator passes a bare `-j`, i.e. unlimited.
+
+## Clang
+
+Pinned to **21.1.8**, from the AlmaLinux 9.8 vault rather than the rolling
+AppStream. `Modules/Replicon/codegen` is a clang-tooling program compiled
+against Clang's C++ AST API, which is internal to LLVM and changes between
+major versions:
+
+| clang  | source                 | result                                        |
+|--------|------------------------|-----------------------------------------------|
+| 19.1.7 | 9.6 vault              | predates `llvm::RewriteBuffer` - no compile    |
+| 20.1.8 | 9.7 vault              | untested                                      |
+| 21.1.8 | 9.8 vault              | builds clean, 1m54s - **pinned**              |
+| 22.1.8 | rolling AppStream      | `ASTContext::getEnumType()` removed - no compile |
+
+Two traps, both hit in practice:
+
+1. The original image asked for `clang` with no version and silently took
+   22.1.8. Every tree - product, ASan, coverage, TSan - needs the generated
+   schema headers, so the whole pipeline fails at codegen.
+2. Pinning the install is not enough. The deps layer runs the repo's own
+   `scripts/install_system_wide.sh`, whose `dnf install` upgraded straight back
+   to 22.1.8 *after* the install-layer assertion had passed. Hence
+   `dnf versionlock` and an assertion in the final layer.
+
+`versionlock`, not `exclude`: an excluded package is invisible, so the repo's
+`dnf install clang` would fail with "all matches were filtered out". A lock
+leaves installs working and blocks only upgrades.
+
+Only the repo is pinned, not the image - every other package stays on the
+stream the rest of the Dockerfile was built against. `ALMA_BASEURL` rewrites
+the stock repos only; the vault repo file is written in a later layer, so a
+local mirror does not redirect it.
+
+## Job control
+
+The repo's dependency script builds two ways and no single knob caps both:
+
+- `cmake --build . --parallel` (the 16 CMake deps). With no number this passes
+  a **bare `-j`** to make - unlimited, not one per core. It overrides
+  `CMAKE_BUILD_PARALLEL_LEVEL` and `MAKEFLAGS`. Measured: 37 concurrent
+  compilers with `nproc` reporting 1. Only a number on the command line caps
+  it, so the flag is rewritten in a throwaway copy of the script, behind a
+  `grep` that aborts if the call changes shape.
+- `make -j"$(nproc)"` (wxWidgets, ACE, libxml2). An explicit `-j` beats
+  `MAKEFLAGS`, so the only way in is `nproc` itself - hence the shim.
+
+`MAKEFLAGS` is a backstop for a bare `make` in a sub-build and overrides
+neither of the above. Both the shim and the rewrite are removed afterwards; an
+image left with a lying `nproc` is a trap for the next person.
+
+## Third-party tree
+
+`/third-party_dep` holds google-benchmark's build tree, which carries the
+googletest it fetched via `-DBENCHMARK_DOWNLOAD_DEPENDENCIES=on`.
+
+**This is now dead.** It existed because `tests/CMakeLists.txt` hardcoded
+`${CMAKE_SOURCE_DIR}/../third-party_dep/benchmark/build/...`; on `cq-std` those
+paths are `find_package(GTest)` / `find_package(benchmark)` against
+`/opt/logiciel`. It is 31 MB and should be dropped at the next rebuild.
